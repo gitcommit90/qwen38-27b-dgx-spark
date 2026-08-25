@@ -7,6 +7,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-qwen38-dflash2}"
 TARGET_MODEL="${TARGET_MODEL:-unsloth/Qwen3.8-27B-NVFP4}"
 DRAFT_MODEL="${DRAFT_MODEL:-incoai/Qwen3.8-27B-DFlash2}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen3.8-27B}"
+SERVED_MODEL_ALIASES="${SERVED_MODEL_ALIASES:-}"
 TARGET_DIR="${TARGET_DIR:-}"
 DRAFT_DIR="${DRAFT_DIR:-}"
 HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
@@ -16,6 +17,7 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-10}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.85}"
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
+SCHEDULING_POLICY="${SCHEDULING_POLICY:-priority}"
 CHAT_TEMPLATE="${CHAT_TEMPLATE:-}"
 
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 1; }
@@ -51,6 +53,7 @@ ARGS=(
   --max-model-len "$MAX_MODEL_LEN"
   --max-num-seqs "$MAX_NUM_SEQS"
   --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
+  --scheduling-policy "$SCHEDULING_POLICY"
   --gpu-memory-utilization "$GPU_MEM_UTIL"
   --enable-prefix-caching
   --reasoning-parser qwen3
@@ -60,6 +63,19 @@ ARGS=(
   --limit-mm-per-prompt.video 0
   --speculative-config "{\"method\":\"dflash\",\"model\":\"$DRAFT_ARG\",\"num_speculative_tokens\":$NUM_SPECULATIVE_TOKENS,\"draft_sample_method\":\"probabilistic\"}"
 )
+
+# vLLM accepts multiple served names for the same weights. Keep the descriptive
+# model name first for metrics and add stable client-facing aliases afterward.
+if [[ -n "$SERVED_MODEL_ALIASES" ]]; then
+  normalized_aliases="${SERVED_MODEL_ALIASES//,/ }"
+  read -r -a served_model_aliases <<<"$normalized_aliases"
+  insert_at=3
+  ARGS=(
+    "${ARGS[@]:0:$insert_at}"
+    "${served_model_aliases[@]}"
+    "${ARGS[@]:$insert_at}"
+  )
+fi
 if [[ -n "$CHAT_TEMPLATE" ]]; then
   [[ -f "$CHAT_TEMPLATE" ]] || { echo "CHAT_TEMPLATE not found: $CHAT_TEMPLATE" >&2; exit 1; }
   MOUNTS+=(-v "$CHAT_TEMPLATE:/models/chat_template.jinja:ro")

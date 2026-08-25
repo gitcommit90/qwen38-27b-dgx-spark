@@ -34,10 +34,11 @@ Raw machine-readable data: [`bench_results_dflash2.json`](./bench_results_dflash
 | Target quantization | NVFP4 / compressed-tensors |
 | DFlash 2 drafter | `incoai/Qwen3.8-27B-DFlash2` |
 | Speculative block | `k=7`, probabilistic sampling |
-| Served model name | `Qwen3.8-27B` |
+| Served model names | `Qwen3.8-27B`; optional aliases via `SERVED_MODEL_ALIASES` |
 | Native context | 262,144 tokens |
 | Max sequences | 10 |
 | Max batched tokens | 16,384 |
+| Scheduling policy | priority |
 | GPU memory utilization | 0.85 |
 | Vision | enabled, up to 2 images per prompt |
 | Reasoning parser | `qwen3` |
@@ -76,8 +77,10 @@ Defaults:
 - target: `unsloth/Qwen3.8-27B-NVFP4`
 - drafter: `incoai/Qwen3.8-27B-DFlash2`
 - API model name: `Qwen3.8-27B`
+- optional additional API aliases: comma-separated `SERVED_MODEL_ALIASES`
 - context: 262,144
 - `k=7`
+- scheduling policy: priority
 - binds `0.0.0.0:8000`
 - restart policy: `unless-stopped`
 
@@ -95,6 +98,12 @@ Use a different compatible target with `TARGET_MODEL` or `TARGET_DIR`:
 TARGET_MODEL=your-org/your-qwen38-27b-nvfp4 ./start-dflash2.sh
 ```
 
+Keep a stable client-facing alias while retaining the canonical model name:
+
+```bash
+SERVED_MODEL_ALIASES=local-active ./start-dflash2.sh
+```
+
 Stop it with:
 
 ```bash
@@ -108,6 +117,7 @@ MAX_MODEL_LEN=32768 \
 MAX_NUM_SEQS=4 \
 GPU_MEM_UTIL=0.85 \
 NUM_SPECULATIVE_TOKENS=7 \
+SCHEDULING_POLICY=priority \
 PORT=8000 \
 ./start-dflash2.sh
 ```
@@ -117,6 +127,96 @@ For a custom chat template:
 ```bash
 CHAT_TEMPLATE=$PWD/chat_template.jinja ./start-dflash2.sh
 ```
+
+## One engine, three logical priority lanes
+
+Use one shared vLLM engine for interactive, delegated, and background work.
+The lanes are request labels handled by the same scheduler, not three model
+processes:
+
+| Lane | Request priority | Typical work |
+|---|---:|---|
+| Foreground | `-100` | Interactive user requests |
+| Normal | `0` | Delegated or ordinary non-interactive work |
+| Background | `100` | Cron, heartbeat, memory, and maintenance work |
+
+Lower numeric values are handled earlier when requests contend; arrival order
+breaks ties. This is a scheduling preference, not a reservation system. The
+lanes share model weights, sequence and batch limits, GPU memory, the KV block
+pool, and the automatic prefix cache. Background work can use the full engine
+when no higher-priority request is waiting.
+
+`start-dflash2.sh` defaults `SCHEDULING_POLICY` to `priority` and passes:
+
+```text
+--scheduling-policy priority
+--enable-prefix-caching
+```
+
+Clients set the top-level `priority` field on each OpenAI-compatible request.
+For example:
+
+```json
+{
+  "model": "local-active",
+  "messages": [{ "role": "user", "content": "Summarize this request." }],
+  "priority": -100
+}
+```
+
+Any nonzero request priority is rejected if the server runs with the default
+FCFS scheduler. Coordinate client and server changes when enabling or disabling
+the lanes.
+
+### Served-name aliases
+
+vLLM accepts several names after one `--served-model-name` flag. The launcher
+keeps the canonical name first, normalizes comma-separated aliases, and inserts
+all aliases before the next option:
+
+```text
+--served-model-name Qwen3.8-27B local-active --host 0.0.0.0
+```
+
+That ordering is load-bearing. In an array-based launcher, inserting aliases
+after `--host` separates that option from its address and produces an invalid
+command. `/v1/models` should list the canonical name and every alias with the
+same model root and context limit.
+
+### Verify priority mode
+
+1. Check the launcher before deployment:
+
+   ```bash
+   bash -n start-dflash2.sh
+   ```
+
+2. Start the service and confirm both model names:
+
+   ```bash
+   SERVED_MODEL_ALIASES=local-active ./start-dflash2.sh
+   curl -s http://127.0.0.1:8000/v1/models
+   ```
+
+3. Inspect the running container command and confirm it contains one engine,
+   `--scheduling-policy priority`, `--enable-prefix-caching`, and contiguous
+   served names.
+4. Submit a synchronized burst of long requests at `-100`, `0`, and `100`, then
+   compare server logs or metrics. Repeat the burst; one short request does not
+   demonstrate ordering under contention.
+
+### Roll back priority mode
+
+Keep a timestamped copy of the launcher before changing scheduler or alias
+arguments. To return to FCFS:
+
+1. Stop clients from sending nonzero `priority` values.
+2. Restart with `SCHEDULING_POLICY=fcfs`, or remove the scheduler override.
+3. Verify the canonical model, aliases, and ordinary requests again.
+
+Diff a backup before restoring it. Retain the corrected served-name ordering;
+an older snapshot can remove priority scheduling and reintroduce broken alias
+placement at the same time.
 
 ## API checks
 
